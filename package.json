@@ -1,7 +1,6 @@
 {
   "name": "opencode-deepseek-pricing",
   "version": "1.0.0",
-  "private": true,
   "type": "module",
   "description": "Official DeepSeek CNY peak/off-peak pricing, cache hit rate and token statistics for OpenCode Desktop.",
   "license": "MIT",
@@ -18,6 +17,17 @@
     ".": "./server.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BrzngZing/opencode-deepseek-pricing.git"
+  },
+  "bugs": {
+    "url": "https://github.com/BrzngZing/opencode-deepseek-pricing/issues"
+  },
+  "homepage": "https://github.com/BrzngZing/opencode-deepseek-pricing#readme",
   "files": [
     "server.ts",
     "gui",

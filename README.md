@@ -27,14 +27,34 @@ OpenCode Desktop 的独立 DeepSeek 人民币计费插件：按 DeepSeek 官方�
 
 ## 安装
 
-1. 将本目录放到 OpenCode 配置的插件目录，例如：
+**环境要求**：OpenCode V2 插件环境（服务端插件使用 `Plugin.define` API），以及支持 GUI 插件 contract `1.22` 的 OpenCode Desktop（2.6.x）。
 
-   ```text
-   ~/.config/opencode/plugins/opencode-deepseek-pricing
-   ```
+### 方式一：通过 OpenCode CLI 安装（推荐）
 
-   （Windows 为 `C:\Users\<你>\.config\opencode\plugins\opencode-deepseek-pricing`。）
+```bash
+opencode plugin add github:BrzngZing/opencode-deepseek-pricing
+```
 
+如需跟随 `main` 分支自动更新：
+
+```bash
+opencode plugin add github:BrzngZing/opencode-deepseek-pricing#main
+```
+
+安装后在 OpenCode Desktop 的 **设置 → 扩展 → 插件** 中确认并重载 GUI 插件。本插件不申请任何 capability，加载后任意会话头部都会出现计费胶囊，点击即可打开独立面板。
+
+### 方式二：手动克隆
+
+```bash
+git clone https://github.com/BrzngZing/opencode-deepseek-pricing.git \
+  ~/.config/opencode/plugins/opencode-deepseek-pricing
+```
+
+Windows 默认目录为 `%USERPROFILE%\.config\opencode\plugins\opencode-deepseek-pricing`。OpenCode 会自动发现该目录下的插件；如果放在别处，请在 `opencode.json` 的 `plugins` 中加入对应路径。
+
+### 方式三：使用本地目录
+
+1. 将本目录放到 OpenCode 配置的插件目录，例如 `~/.config/opencode/plugins/opencode-deepseek-pricing`。
 2. 在 `~/.config/opencode/opencode.json`（或 `opencode.jsonc`）的 `plugins` 数组中追加本地路径：
 
    ```json
@@ -45,7 +65,7 @@ OpenCode Desktop 的独立 DeepSeek 人民币计费插件：按 DeepSeek 官方�
    }
    ```
 
-3. 重新加载 OpenCode 或重启桌面应用。首次加载 GUI 插件时桌面应用可能提示启用/确认；本插件不申请任何 capability。插件加载后，在任意会话头部即可看到计费胶囊，点击打开独立面板。
+3. 重新加载 OpenCode 或重启桌面应用。首次加载 GUI 插件时桌面应用可能提示启用/确认。
 
 > GUI 部分针对 OpenCode Desktop 的 GUI 插件 contract `1.22`（`gui/plugin.toml`）。旧版 Electron `.cjs` GUI 不受支持。
 
