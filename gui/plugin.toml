@@ -1,0 +1,6 @@
+id = "opencode-deepseek-pricing"
+name = "DeepSeek 计费（人民币）"
+version = "1.0.0"
+contract = "1.22"
+entry = "init.ts"
+description = "官方 DeepSeek 人民币峰谷价目、缓存命中与 token 统计；会话头部独立入口，不修改原生 USD。"
