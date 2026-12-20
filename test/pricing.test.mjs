@@ -9,6 +9,7 @@ const {
   PRICING_ROWS,
   HOLIDAYS,
   findPriceRow,
+  freeReferenceRow,
   isPeakAt,
   nextFlipAt,
   marketStateAt,
@@ -69,6 +70,12 @@ test("official price rows and aliases", () => {
   assert.equal(findPriceRow("deepseek-v4.1-flash-free"), null)
   assert.equal(findPriceRow("big-pickle"), null)
   assert.equal(findPriceRow("some-other-model"), null)
+
+  // Free models keep ¥0 pricing but can map to an official row for reference only.
+  assert.equal(freeReferenceRow("deepseek-v4.1-flash-free")?.id, "deepseek-flash")
+  assert.equal(freeReferenceRow("deepseek-v4-pro-free")?.id, "deepseek-v4-pro")
+  assert.equal(freeReferenceRow("big-pickle"), null)
+  assert.equal(freeReferenceRow("deepseek-flash"), null)
 })
 
 test("built-in holiday table covers 2026 and 2027 official dates", () => {
@@ -470,6 +477,22 @@ test("aggregateMessages combines priced, free and unpriced messages and splits p
   assert.equal(unpricedGroup.kind, "unpriced")
   assert.equal(unpricedGroup.messages, 1)
   assert.equal(unpricedGroup.priced.messages, 0)
+
+  // Free usage quota is kept out of the paid total; free DeepSeek aliases get a
+  // clearly separated official-price reference value (peak-aware), others none.
+  assert.equal(o.free.messages, 2)
+  assert.equal(o.free.cny, 0)
+  assert.equal(o.free.referenceMessages, 1)
+  // free1: (100*1 + 900*0.02 + 15*4) / 1e6 * 2 (peak) = 0.000356; free2 has no reference row.
+  assert.ok(Math.abs(o.free.referenceCny - 0.000356) < 1e-12)
+  assert.ok(Math.abs(o.priced.cny - (offCost + peakCost)) < 1e-12)
+  const freeFlashGroup = agg.byModel.find((m) => m.modelID === "deepseek-v4.1-flash-free")
+  assert.equal(freeFlashGroup.free.referenceMessages, 1)
+  assert.ok(Math.abs(freeFlashGroup.free.referenceCny - 0.000356) < 1e-12)
+  const bigPickle = agg.byModel.find((m) => m.modelID === "big-pickle")
+  assert.equal(bigPickle.free.messages, 1)
+  assert.equal(bigPickle.free.referenceMessages, 0)
+  assert.equal(bigPickle.free.referenceCny, 0)
 
   assert.equal(agg.bySession.length, 3)
   assert.equal(agg.byProject.length, 2)

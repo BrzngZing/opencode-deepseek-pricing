@@ -74,7 +74,7 @@ module.exports = plugin.defineWindow((ctx) => {
     aggregate: null,
     updatedAt: 0,
   }
-  let scopeMode = "project"
+  let scopeMode = "session"
   let running = false
   let queued = false
   let queuedForce = false
@@ -263,32 +263,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }, delay)
   }
 
-  function buildScopeView(aggregate, directory, mode) {
-    if (!aggregate) return null
-    if (mode === "all") {
-      return {
-        mode: "all",
-        directory: "全部项目",
-        summary: aggregate.overall,
-        sessions: aggregate.bySession,
-        models: aggregate.byModel,
-        projects: aggregate.byProject,
-        messageCount: aggregate.overall.messages,
-        sessionCount: aggregate.bySession.length,
-        projectCount: aggregate.byProject.length,
-      }
-    }
-
-    const group = projectGroupFor(aggregate, directory)
-    const targetDirectory = group?.directory ?? (directory || "")
-    const analyzed = targetDirectory
-      ? aggregate.analyzed.filter((item) => sameDirectory(item.directory, targetDirectory))
-      : []
-    const summary = group ?? EMPTY_SUMMARY
-    const sessions = targetDirectory
-      ? aggregate.bySession.filter((item) => sameDirectory(item.directory, targetDirectory))
-      : []
-
+  function groupModels(analyzed) {
     const modelBuckets = new Map()
     for (const item of analyzed) {
       let bucket = modelBuckets.get(item.modelKey)
@@ -309,20 +284,73 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       bucket.items.push(item)
     }
-    const models = [...modelBuckets.values()]
+    return [...modelBuckets.values()]
       .map((bucket) => ({
         ...bucket.meta,
         key: bucket.meta.key,
         ...summarizeAnalyzed(bucket.items),
       }))
       .sort(compareGroups)
+  }
+
+  function buildScopeView(aggregate, directory, mode, sessionId) {
+    if (!aggregate) return null
+    if (mode === "all") {
+      return {
+        mode: "all",
+        directory: "全部项目",
+        rangeText: `全部 ${aggregate.byProject.length} 个项目目录`,
+        summary: aggregate.overall,
+        sessions: aggregate.bySession,
+        models: aggregate.byModel,
+        projects: aggregate.byProject,
+        messageCount: aggregate.overall.messages,
+        sessionCount: aggregate.bySession.length,
+        projectCount: aggregate.byProject.length,
+      }
+    }
+
+    if (mode === "session") {
+      const group = sessionId
+        ? aggregate.bySession.find((item) => item.sessionId === sessionId)
+        : null
+      const analyzed = sessionId
+        ? aggregate.analyzed.filter((item) => item.sessionId === sessionId)
+        : []
+      const targetDirectory = group?.directory ?? (directory || "")
+      const project = targetDirectory ? projectGroupFor(aggregate, targetDirectory) : null
+      const title = group?.sessionTitle || sessionId || "未命名会话"
+      return {
+        mode: "session",
+        directory: targetDirectory || "未识别项目",
+        rangeText: `当前会话：${title}（${sessionId || "—"}）${targetDirectory ? ` · ${targetDirectory}` : ""}`,
+        summary: group ?? EMPTY_SUMMARY,
+        sessions: group ? [group] : [],
+        models: groupModels(analyzed),
+        projects: project ? [project] : [],
+        messageCount: analyzed.length,
+        sessionCount: sessionId ? 1 : 0,
+        projectCount: project || targetDirectory ? 1 : 0,
+      }
+    }
+
+    const group = projectGroupFor(aggregate, directory)
+    const targetDirectory = group?.directory ?? (directory || "")
+    const analyzed = targetDirectory
+      ? aggregate.analyzed.filter((item) => sameDirectory(item.directory, targetDirectory))
+      : []
+    const summary = group ?? EMPTY_SUMMARY
+    const sessions = targetDirectory
+      ? aggregate.bySession.filter((item) => sameDirectory(item.directory, targetDirectory))
+      : []
 
     return {
       mode: "project",
       directory: targetDirectory || "未识别项目",
+      rangeText: `项目目录：${targetDirectory || "未识别项目"}`,
       summary,
       sessions,
-      models,
+      models: groupModels(analyzed),
       projects: group ? [group] : [],
       messageCount: analyzed.length,
       sessionCount: sessions.length,
@@ -330,16 +358,21 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  function getScopeView(aggregate, directory, mode) {
+  function getScopeView(aggregate, directory, mode, sessionId) {
     if (!aggregate) return null
     let byKey = scopeCache.get(aggregate)
     if (!byKey) {
       byKey = new Map()
       scopeCache.set(aggregate, byKey)
     }
-    const key = mode === "all" ? "all" : `project:${normalizeDirectory(directory)}`
+    const key =
+      mode === "all"
+        ? "all"
+        : mode === "session"
+          ? `session:${sessionId ?? ""}`
+          : `project:${normalizeDirectory(directory)}`
     if (byKey.has(key)) return byKey.get(key)
-    const view = buildScopeView(aggregate, directory, mode)
+    const view = buildScopeView(aggregate, directory, mode, sessionId)
     byKey.set(key, view)
     return view
   }
@@ -438,6 +471,36 @@ module.exports = plugin.defineWindow((ctx) => {
     ])
   }
 
+  function tokenBucketBlock(prefix, bucket) {
+    const total = bucket.totalTokens || 0
+    return [
+      tokenRow(`${prefix}-input`, "未命中输入（input）", bucket.tokens.input, total, "neutral"),
+      tokenRow(`${prefix}-read`, "缓存命中读（cache.read）", bucket.tokens.cacheRead, total, "success"),
+      tokenRow(`${prefix}-write`, "缓存写入（cache.write）", bucket.tokens.cacheWrite, total, "warning"),
+      tokenRow(
+        `${prefix}-output`,
+        `输出（output ${formatInt(bucket.tokens.output)} + reasoning ${formatInt(bucket.tokens.reasoning)}）`,
+        bucket.outputTotal,
+        total,
+        "accent",
+      ),
+    ]
+  }
+
+  function splitCounts(stats) {
+    const parts = [`付费 ${formatInt(stats.priced.messages)}`]
+    if (stats.free.messages > 0 || stats.priced.messages === 0) {
+      parts.push(`免费 ${formatInt(stats.free.messages)}`)
+    }
+    if (stats.unpriced.messages > 0) parts.push(`未计价 ${formatInt(stats.unpriced.messages)}`)
+    return parts.join(" / ")
+  }
+
+  function freeReferenceNote(free) {
+    if (!free || free.referenceMessages <= 0 || free.referenceCny <= 0) return ""
+    return ` · 按官方价目参考 ${formatCny(free.referenceCny, 2)}（不计费）`
+  }
+
   function errorBanner(view) {
     return ui.frame(
       {
@@ -474,21 +537,42 @@ module.exports = plugin.defineWindow((ctx) => {
     const market = marketStateAt(Date.now())
     const directory = resolveDirectory(props)
     let text = `${market.shortLabel} · 正在读取计费…`
+    let stats = EMPTY_SUMMARY
     if (!state.aggregate) {
       if (state.status === "error") text = `${market.shortLabel} · 人民币统计加载失败`
     } else {
-      const scope = getScopeView(state.aggregate, directory, "project")
-      const stats = scope ? scope.summary : EMPTY_SUMMARY
-      const amount = summaryAmountText(stats, 2)
+      const scope = getScopeView(state.aggregate, directory, "session", props.sessionId)
+      stats = scope ? scope.summary : EMPTY_SUMMARY
+      const paidCount = stats.priced.messages
+      const freeCount = stats.free.messages
       if (stats.messages === 0) {
         text = `${market.shortLabel}时 · 暂无消息`
       } else if (props.compact) {
-        text = `${market.shortLabel} · ${formatCountdown(market.countdownMs)} · ${amount}`
+        const parts = [market.shortLabel, formatCountdown(market.countdownMs)]
+        if (paidCount > 0) parts.push(`付 ${formatCny(stats.priced.cny, 2)}`)
+        if (freeCount > 0) parts.push(`免 ${formatInt(freeCount)} 条`)
+        text = parts.join(" · ")
       } else {
-        text = `${market.shortLabel}时 · ${formatCountdown(market.countdownMs)} 后转${market.nextShortLabel} · 命中 ${formatHitRate(stats.hit.rate)} · ${amount}`
+        const parts = [
+          `${market.shortLabel}时`,
+          `${formatCountdown(market.countdownMs)} 后转${market.nextShortLabel}`,
+        ]
+        if (paidCount > 0) parts.push(`付费 ${formatCny(stats.priced.cny, 2)}`)
+        if (freeCount > 0) parts.push(`免费 ${formatInt(freeCount)} 条`)
+        if (paidCount === 0 && freeCount === 0) parts.push(`未计价 ${formatInt(stats.unpriced.messages)} 条`)
+        if (paidCount > 0) parts.push(`命中 ${formatHitRate(stats.priced.hit.rate)}`)
+        text = parts.join(" · ")
       }
     }
-    const help = `${market.label}（${market.reasonText}）。下次${market.nextLabel}：${formatBeijingDateTime(market.nextFlipAt)}（北京时间）。点击打开 DeepSeek 官方人民币计费明细；原生 USD 保持不变。`
+    const paidHelp =
+      stats.priced.messages > 0
+        ? `当前会话付费估算 ${formatCny(stats.priced.cny, 4)}（${formatInt(stats.priced.messages)} 条付费回复，仅 DeepSeek 付费模型）`
+        : "当前会话暂无付费回复"
+    const freeHelp =
+      stats.free.messages > 0
+        ? `；免费使用额度 ${formatInt(stats.free.messages)} 条回复，实际 ¥0.00${freeReferenceNote(stats.free)}，不计入付费合计`
+        : ""
+    const help = `${market.label}（${market.reasonText}）。下次${market.nextLabel}：${formatBeijingDateTime(market.nextFlipAt)}（北京时间）。${paidHelp}${freeHelp}。点击打开计费明细（可切换当前会话 / 当前项目 / 全部项目）；原生 USD 保持不变。`
     return ui.button({
       key: "ds-pricing-header",
       text,
@@ -504,7 +588,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const market = marketStateAt(Date.now())
     const directory = resolveDirectory(props)
     const mode = scopeMode
-    const scope = state.aggregate ? getScopeView(state.aggregate, directory, mode) : null
+    const scope = state.aggregate
+      ? getScopeView(state.aggregate, directory, mode, props.sessionId)
+      : null
     const stats = scope ? scope.summary : EMPTY_SUMMARY
     const children = []
 
@@ -512,7 +598,11 @@ module.exports = plugin.defineWindow((ctx) => {
       ui.row({ key: "title-row", w: "full", align: "center", justify: "between", gap: 8 }, [
         ui.col({ gap: 2, grow: 1 }, [
           ui.text("DeepSeek 计费", { size: 18, weight: "semibold", color: "text-strong" }),
-          ui.text("独立人民币统计 · 不修改原生右上角 USD", { size: 11, color: "text-weak", wrap: true }),
+          ui.text("当前会话默认 · 付费与免费使用额度分列 · 不修改原生右上角 USD", {
+            size: 11,
+            color: "text-weak",
+            wrap: true,
+          }),
         ]),
         ui.button({
           text: "刷新",
@@ -620,40 +710,64 @@ module.exports = plugin.defineWindow((ctx) => {
               size: "small",
               variant: "pill",
               items: [
+                { id: "session", label: "当前会话" },
                 { id: "project", label: "当前项目" },
                 { id: "all", label: "全部项目" },
               ],
               onChange: view.Handler((event) => setScope(event.value)),
             }),
             ui.text(
-              `${scope.projectCount} 个项目 · ${formatInt(scope.sessionCount)} 个会话 · ${formatInt(scope.messageCount)} 条回复`,
+              mode === "session"
+                ? `${formatInt(scope.messageCount)} 条回复 · 当前会话`
+                : `${scope.projectCount} 个项目 · ${formatInt(scope.sessionCount)} 个会话 · ${formatInt(scope.messageCount)} 条回复`,
               { size: 11, color: "text-weak", grow: 1, wrap: true },
             ),
           ]),
-          ui.text(`范围：${scope.directory}`, {
+          ui.text(`范围：${scope.rangeText || scope.directory}`, {
             size: 10,
             color: "text-weaker",
             wrap: true,
           }),
+          mode !== "session"
+            ? ui.text(
+                "提示：项目/全部项目会汇总多个会话；只想看当前会话请切换到「当前会话」。",
+                { size: 10, color: "text-weaker", wrap: true },
+              )
+            : null,
         ],
       ),
     )
 
-    // KPI cards
+    // KPI cards: paid usage and free usage quota are shown as separate headline metrics.
+    const freeSubParts = []
+    if (stats.free.messages > 0) {
+      freeSubParts.push("实际 ¥0.00")
+      freeSubParts.push(`${formatTokens(stats.free.totalTokens)} tok`)
+      if (stats.free.referenceMessages > 0) {
+        freeSubParts.push(`按官方价目参考 ${formatCny(stats.free.referenceCny, 2)}`)
+      }
+      freeSubParts.push("不计入付费合计")
+    } else {
+      freeSubParts.push("当前范围没有免费模型回复")
+    }
     children.push(
       ui.row({ key: "kpis", w: "full", gap: 8, wrap: true, align: "stretch" }, [
         kpiCard(
           "kpi-cny",
-          "人民币估算合计",
+          "付费使用（DeepSeek 官方价目）",
           formatCny(stats.priced.cny, 4),
-          `DeepSeek 官方价目 · 付费回复 ${formatInt(stats.priced.messages)} 条`,
+          `付费回复 ${formatInt(stats.priced.messages)} 条 · 仅统计 DeepSeek 付费模型`,
           { valueSize: 24 },
         ),
         kpiCard(
-          "kpi-hit",
-          "缓存命中率（全部模型）",
-          stats.hit.text,
-          `命中 ${formatTokens(stats.hit.hitTokens)} / 计费输入 ${formatTokens(stats.hit.promptTokens)}`,
+          "kpi-free",
+          "免费使用额度（免费模型）",
+          `${formatInt(stats.free.messages)} 条回复`,
+          freeSubParts.join(" · "),
+          {
+            valueSize: 20,
+            color: stats.free.messages > 0 ? "status-success" : "text-weak",
+          },
         ),
         kpiCard(
           "kpi-paid-hit",
@@ -672,7 +786,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ]),
     )
 
-    // Cost breakdown
+    // Paid cost breakdown + separate free usage quota
     const costChildren = [
       kvRow(
         "峰时消息费用",
@@ -687,12 +801,27 @@ module.exports = plugin.defineWindow((ctx) => {
       kvRow("峰时加价（实际 − 全谷基线）", formatCny(stats.priced.peakPremiumCny, 4)),
       kvRow("全按谷价基线（参考）", formatCny(stats.priced.baselineCny, 4)),
       ui.divider(),
-      kvRow("合计（实际估算）", formatCny(stats.priced.cny, 4), { weight: "semibold" }),
+      kvRow("付费合计（实际估算）", formatCny(stats.priced.cny, 4), { weight: "semibold" }),
+      ui.divider(),
+      kvRow(
+        "免费使用额度（免费模型）",
+        `${formatInt(stats.free.messages)} 条回复 · ¥0.00`,
+        { color: "status-success" },
+      ),
     ]
+    if (stats.free.messages > 0 && stats.free.referenceMessages > 0) {
+      costChildren.push(
+        kvRow(
+          "免费使用按官方价目参考（不计费）",
+          formatCny(stats.free.referenceCny, 4),
+          { color: "text-base" },
+        ),
+      )
+    }
     if (stats.free.messages > 0) {
       costChildren.push(
         ui.text(
-          `免费模型 ${formatInt(stats.free.messages)} 条回复：¥0.00（单列，不计入上方合计）`,
+          `免费使用额度 ${formatInt(stats.free.messages)} 条回复实际计费 ¥0.00${freeReferenceNote(stats.free)}；完全不计入上方付费合计。`,
           { size: 11, color: "text-weak", wrap: true },
         ),
       )
@@ -700,7 +829,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (stats.unpriced.messages > 0) {
       costChildren.push(
         ui.text(
-          `未计价模型 ${formatInt(stats.unpriced.messages)} 条回复：不在官方 DeepSeek 价表内，不计入上方合计`,
+          `未计价模型 ${formatInt(stats.unpriced.messages)} 条回复：不在官方 DeepSeek 价表内，不计入付费合计`,
           { size: 11, color: "text-weak", wrap: true },
         ),
       )
@@ -708,55 +837,115 @@ module.exports = plugin.defineWindow((ctx) => {
     children.push(
       sectionCard(
         "cost-card",
-        "费用拆分（DeepSeek 付费模型）",
-        "峰时 = 谷价 ×2；按每条 assistant 消息完成时间（completed ?? created）判定",
+        "付费费用拆分（DeepSeek 付费模型）",
+        "仅统计 DeepSeek 付费模型；峰时 = 谷价 ×2；按每条 assistant 消息完成时间（completed ?? created）判定；免费使用额度单列",
         costChildren,
       ),
     )
 
-    // Tokens and cache hit
-    const tokens = stats.tokens
-    const totalTokens = stats.totalTokens || 0
+    // Tokens and cache hit: paid and free usage are separated, then summed as all models.
+    const tokenChildren = [
+      ui.row({ w: "full", align: "center", gap: 8, wrap: true }, [
+        ui.text("付费使用（DeepSeek 付费模型）", { size: 12, weight: "semibold", color: "text-strong" }),
+        ui.badge({ text: `付费 ${formatInt(stats.priced.messages)} 条`, variant: "accent" }),
+        ui.spacer({ grow: 1 }),
+        ui.text(formatCny(stats.priced.cny, 4), {
+          size: 12,
+          weight: "semibold",
+          mono: true,
+          tabular: true,
+        }),
+      ]),
+      ...tokenBucketBlock("paid", stats.priced),
+      kvRow(
+        "付费缓存命中率",
+        `${stats.priced.hit.text}（命中 ${formatInt(stats.priced.hit.hitTokens)} / 计费输入 ${formatInt(stats.priced.hit.promptTokens)}）`,
+      ),
+      kvRow(
+        "付费 Token 合计",
+        `${formatInt(stats.priced.totalTokens)}（${formatTokens(stats.priced.totalTokens)}）`,
+      ),
+      ui.divider(),
+      ui.row({ w: "full", align: "center", gap: 8, wrap: true }, [
+        ui.text("免费使用额度（免费模型）", { size: 12, weight: "semibold", color: "text-strong" }),
+        ui.badge({ text: `免费 ${formatInt(stats.free.messages)} 条`, variant: "success" }),
+        ui.spacer({ grow: 1 }),
+        ui.text("实际 ¥0.00", {
+          size: 12,
+          weight: "semibold",
+          color: "status-success",
+          mono: true,
+          tabular: true,
+        }),
+      ]),
+    ]
+    if (stats.free.messages > 0) {
+      tokenChildren.push(
+        ...tokenBucketBlock("free", stats.free),
+        kvRow(
+          "免费缓存命中率",
+          `${stats.free.hit.text}（命中 ${formatInt(stats.free.hit.hitTokens)} / 计费输入 ${formatInt(stats.free.hit.promptTokens)}）`,
+        ),
+        kvRow(
+          "免费 Token 合计",
+          `${formatInt(stats.free.totalTokens)}（${formatTokens(stats.free.totalTokens)}）`,
+        ),
+      )
+      if (stats.free.referenceMessages > 0) {
+        tokenChildren.push(
+          kvRow(
+            "免费使用按官方价目参考（不计费、不计入付费）",
+            formatCny(stats.free.referenceCny, 4),
+            { color: "text-base" },
+          ),
+        )
+      }
+    } else {
+      tokenChildren.push(
+        ui.text("当前范围没有免费模型回复。", { size: 11, color: "text-weak", wrap: true }),
+      )
+    }
+    tokenChildren.push(
+      ui.divider(),
+      ui.row({ w: "full", align: "center", gap: 8, wrap: true }, [
+        ui.text("全部模型合计（付费 + 免费 + 未计价）", {
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+        }),
+        ui.spacer({ grow: 1 }),
+        ui.text(`${formatInt(stats.totalTokens)} tok`, {
+          size: 11,
+          color: "text-weak",
+          mono: true,
+          tabular: true,
+        }),
+      ]),
+      ui.progressBar({
+        value: (stats.hit.rate ?? 0) * 100,
+        max: 100,
+        tone: "success",
+        height: 6,
+      }),
+      kvRow(
+        "缓存命中率（全部模型）",
+        `${stats.hit.text}（命中 ${formatInt(stats.hit.hitTokens)} / 计费输入 ${formatInt(stats.hit.promptTokens)}）`,
+      ),
+      kvRow(
+        "总 Token（全部模型）",
+        `${formatInt(stats.totalTokens)}（${formatTokens(stats.totalTokens)}）`,
+      ),
+      ui.text(
+        "缓存命中率 = 缓存命中读 ÷（未命中输入 + 缓存命中读 + 缓存写入）。无输入时显示 —；部分命中不会四舍五入为 100%。",
+        { size: 11, color: "text-weaker", wrap: true },
+      ),
+    )
     children.push(
       sectionCard(
         "token-card",
-        "缓存与 Token（全部模型）",
-        "四类 token 互斥；reasoning 单列并计入输出费用，只计一次",
-        [
-          tokenRow("token-input", "未命中输入（input）", tokens.input, totalTokens, "neutral"),
-          tokenRow("token-read", "缓存命中读（cache.read）", tokens.cacheRead, totalTokens, "success"),
-          tokenRow("token-write", "缓存写入（cache.write）", tokens.cacheWrite, totalTokens, "warning"),
-          tokenRow(
-            "token-output",
-            `输出（output ${formatInt(tokens.output)} + reasoning ${formatInt(tokens.reasoning)}）`,
-            stats.outputTotal,
-            totalTokens,
-            "accent",
-          ),
-          ui.divider(),
-          ui.progressBar({
-            value: (stats.hit.rate ?? 0) * 100,
-            max: 100,
-            tone: "success",
-            height: 6,
-          }),
-          kvRow(
-            "缓存命中率（全部模型）",
-            `${stats.hit.text}（命中 ${formatInt(stats.hit.hitTokens)} / 计费输入 ${formatInt(stats.hit.promptTokens)}）`,
-          ),
-          kvRow(
-            "缓存命中率（DeepSeek 付费）",
-            `${stats.priced.hit.text}（命中 ${formatInt(stats.priced.hit.hitTokens)} / 计费输入 ${formatInt(stats.priced.hit.promptTokens)}）`,
-          ),
-          kvRow(
-            "总 Token",
-            `${formatInt(stats.totalTokens)}（${formatTokens(stats.totalTokens)}）`,
-          ),
-          ui.text(
-            "缓存命中率 = 缓存命中读 ÷（未命中输入 + 缓存命中读 + 缓存写入）。无输入时显示 —；部分命中不会四舍五入为 100%。",
-            { size: 11, color: "text-weaker", wrap: true },
-          ),
-        ],
+        "缓存与 Token（付费 / 免费分列）",
+        "四类 token 互斥；reasoning 计入输出且只计一次；付费与免费使用额度分开统计",
+        tokenChildren,
       ),
     )
 
@@ -765,13 +954,15 @@ module.exports = plugin.defineWindow((ctx) => {
     for (let index = 0; index < scope.models.length; index++) {
       const model = scope.models[index]
       const variant = model.kind === "priced" ? "accent" : model.kind === "free" ? "success" : "warning"
-      const kindLabel = model.kind === "priced" ? "DeepSeek 付费" : model.kind === "free" ? "免费" : "未计价"
+      const kindLabel =
+        model.kind === "priced" ? "DeepSeek 付费" : model.kind === "free" ? "免费额度" : "未计价"
       const amount =
         model.kind === "priced" ? formatCny(model.priced.cny, 4) : model.kind === "free" ? "¥0.00" : "—"
       const peakSplit =
         model.kind === "priced"
           ? ` · 峰 ${formatInt(model.priced.peakMessages)} / 谷 ${formatInt(model.priced.offPeakMessages)}`
           : ""
+      const freeRef = model.kind === "free" ? freeReferenceNote(model.free) : ""
       modelRows.push(
         ui.col({ key: `model:${model.key}`, w: "full", gap: 5 }, [
           ui.row({ w: "full", align: "center", gap: 8 }, [
@@ -785,7 +976,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.badge({ text: kindLabel, variant }),
               ]),
               ui.text(
-                `${model.providerID}/${model.modelID} · ${formatInt(model.messages)} 条回复${peakSplit} · 命中 ${model.hit.text}`,
+                `${model.providerID}/${model.modelID} · ${formatInt(model.messages)} 条回复${peakSplit} · 命中 ${model.hit.text}${freeRef}`,
                 { size: 11, color: "text-weak", wrap: true },
               ),
               ui.text(
@@ -820,7 +1011,7 @@ module.exports = plugin.defineWindow((ctx) => {
       sectionCard(
         "model-card",
         "模型明细",
-        "同一官方模型的不同别名合并计价；免费与表外模型单独列示",
+        "付费、免费使用额度、未计价分别列示；同一官方模型的不同别名合并计价",
         modelRows,
       ),
     )
@@ -834,7 +1025,7 @@ module.exports = plugin.defineWindow((ctx) => {
             ui.col({ grow: 1, minW: 120, gap: 2 }, [
               ui.text(name, { size: 12, weight: "semibold", color: "text-strong", truncate: true }),
               ui.text(
-                `${project.directory} · ${formatInt(project.messages)} 条回复 · 命中 ${project.hit.text}`,
+                `${project.directory} · ${formatInt(project.messages)} 条回复（${splitCounts(project)}） · 命中 ${project.hit.text}${freeReferenceNote(project.free)}`,
                 { size: 10, color: "text-weaker", wrap: true },
               ),
             ]),
@@ -861,7 +1052,7 @@ module.exports = plugin.defineWindow((ctx) => {
         sectionCard(
           "project-card",
           "项目汇总",
-          "全部项目 · 含子代理会话 · 人民币仅统计 DeepSeek 付费模型",
+          "全部项目 · 含子代理会话 · 付费金额仅统计 DeepSeek 付费模型；免费使用额度单列 ¥0.00",
           projectRows,
         ),
       )
@@ -878,7 +1069,7 @@ module.exports = plugin.defineWindow((ctx) => {
               session.parentID ? ui.badge({ text: "子代理", variant: "subtle" }) : null,
             ]),
             ui.text(
-              `${session.sessionId} · ${formatInt(session.messages)} 条回复 · 命中 ${session.hit.text}`,
+              `${session.sessionId} · ${formatInt(session.messages)} 条回复（${splitCounts(session)}） · 命中 ${session.hit.text}${freeReferenceNote(session.free)}`,
               { size: 10, color: "text-weaker", wrap: true },
             ),
             mode === "all" && session.directory
@@ -911,7 +1102,7 @@ module.exports = plugin.defineWindow((ctx) => {
       sectionCard(
         "session-card",
         mode === "all" ? "会话明细（全部项目）" : "会话明细（当前项目）",
-        "包含主会话与子代理会话；命中率为该会话全部模型 token 汇总",
+        "包含主会话与子代理会话；展示付费金额与免费使用额度，命中率为该会话全部模型 token 汇总",
         sessionRows,
       ),
     )
@@ -953,7 +1144,11 @@ module.exports = plugin.defineWindow((ctx) => {
           { size: 11, color: "text-weak", wrap: true },
         ),
         ui.text(
-          "统计范围：全部项目/当前目录下的所有会话（包含子代理）与所有模型；只读 OpenCode 本地 API，不写入数据库。免费模型单列 ¥0.00，未计价表外模型不冒充 ¥0。",
+          "免费与付费分列：付费合计只统计 DeepSeek 付费模型；免费模型（如 opencode/deepseek-v4.1-flash-free、big-pickle）单独统计回复数、token 与命中率，实际计费 ¥0.00，不计入付费合计。带 -free 的 DeepSeek 模型会额外显示按官方价目折算的参考值（标注「不计费」）。未计价表外模型不冒充 ¥0。",
+          { size: 11, color: "text-weak", wrap: true },
+        ),
+        ui.text(
+          "统计范围：默认当前会话；可切换当前项目（同一目录下全部会话）或全部项目。所有范围都包含主会话与子代理会话、所有模型；只读 OpenCode 本地 API，不写入数据库。",
           { size: 11, color: "text-weak", wrap: true },
         ),
         ui.text(
@@ -961,7 +1156,7 @@ module.exports = plugin.defineWindow((ctx) => {
           { size: 11, color: "text-weak", wrap: true },
         ),
         ui.text(
-          "局限：官方人民币价目估算，实际扣费以 DeepSeek 账单为准；已内置 2026–2027 中国法定节假日，2028 年起暂按普通工作日处理；原生右上角 USD 价格和显示均未修改。",
+          "局限：本插件按官方目录价估算应付金额，实际扣费以 DeepSeek 账单为准；若 DeepSeek 账号有赠送余额，平台会优先扣减赠送余额，本地 API 无法获知其余额与历史扣减，因此不会把它算作「已免费」。已内置 2026–2027 中国法定节假日，2028 年起暂按普通工作日处理；原生右上角 USD 价格和显示均未修改。",
           { size: 11, color: "text-weak", wrap: true },
         ),
         ui.text(

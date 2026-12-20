@@ -55,6 +55,27 @@ function priceAt(row, isPeak) {
 }
 
 /**
+ * For a free model such as `deepseek-v4.1-flash-free`, find the official
+ * DeepSeek price row it is equivalent to. Used only for a clearly labelled
+ * reference value; free calls are still billed at ¥0.00.
+ */
+function freeReferenceRow(modelID) {
+  const id = String(modelID ?? "").trim().toLowerCase()
+  if (!id || !id.endsWith("-free")) return null
+  return findPriceRow(id.slice(0, -5))
+}
+
+/** Off-peak list-price cost of a token bucket under one official price row. */
+function offPeakCostCny(tokens, prices) {
+  return (
+    ((tokens.input + tokens.cacheWrite) * prices.cacheMiss +
+      tokens.cacheRead * prices.cacheHit +
+      (tokens.output + tokens.reasoning) * prices.output) /
+    1e6
+  )
+}
+
+/**
  * Chinese statutory holidays built into the plugin.
  * Sources:
  * - 2026: https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm
@@ -501,15 +522,11 @@ function analyzeNormalized(record, options = {}) {
   let cny = null
   let baselineCny = null
   let peakPremiumCny = null
+  let referenceCny = null
 
   if (pricing.kind === "priced") {
     isPeak = effectiveTs == null ? false : isPeakAt(effectiveTs)
-    const row = pricing.row
-    const offPeakCny =
-      ((tokens.input + tokens.cacheWrite) * row.offPeak.cacheMiss +
-        tokens.cacheRead * row.offPeak.cacheHit +
-        (tokens.output + tokens.reasoning) * row.offPeak.output) /
-      1e6
+    const offPeakCny = offPeakCostCny(tokens, pricing.row.offPeak)
     baselineCny = offPeakCny
     cny = isPeak ? offPeakCny * 2 : offPeakCny
     peakPremiumCny = cny - baselineCny
@@ -518,6 +535,14 @@ function analyzeNormalized(record, options = {}) {
     cny = 0
     baselineCny = 0
     peakPremiumCny = 0
+    const referenceRow = freeReferenceRow(n.modelID)
+    if (referenceRow) {
+      const offPeakReference = offPeakCostCny(tokens, referenceRow.offPeak)
+      const referencePeak = effectiveTs == null ? false : isPeakAt(effectiveTs)
+      // Reference only: shows what the free call would have cost at the
+      // official list price; never added to the paid total.
+      referenceCny = referencePeak ? offPeakReference * 2 : offPeakReference
+    }
   }
 
   return {
@@ -531,6 +556,7 @@ function analyzeNormalized(record, options = {}) {
     cny,
     baselineCny,
     peakPremiumCny,
+    referenceCny,
   }
 }
 
@@ -549,7 +575,7 @@ function blankBucketAccumulator() {
       peakCny: 0,
       peakPremiumCny: 0,
     },
-    free: { messages: 0, tokens: emptyTokens() },
+    free: { messages: 0, tokens: emptyTokens(), referenceCny: 0, referenceMessages: 0 },
     unpriced: { messages: 0, tokens: emptyTokens() },
   }
 }
@@ -574,6 +600,10 @@ function accumulate(bucket, a) {
   } else if (a.kind === "free") {
     bucket.free.messages++
     addTokens(bucket.free.tokens, a.tokens)
+    if (a.referenceCny != null) {
+      bucket.free.referenceCny += a.referenceCny
+      bucket.free.referenceMessages++
+    }
   } else {
     bucket.unpriced.messages++
     addTokens(bucket.unpriced.tokens, a.tokens)
@@ -616,6 +646,8 @@ function finalizeBucket(acc) {
       totalTokens: mf.totalTokens,
       hit: mf.hit,
       cny: 0,
+      referenceCny: acc.free.referenceCny,
+      referenceMessages: acc.free.referenceMessages,
     },
     unpriced: {
       messages: acc.unpriced.messages,
@@ -758,6 +790,8 @@ module.exports = {
   PRICING_ROWS,
   findPriceRow,
   priceAt,
+  freeReferenceRow,
+  offPeakCostCny,
   HOLIDAY_RANGES,
   HOLIDAYS,
   beijingParts,
