@@ -13,11 +13,11 @@ const {
   freeModelsFromCatalog,
   marketStateAt,
   normalizeMessage,
-  projectGroupFor,
   summarizeAnalyzed,
 } = require("./pricing.ts")
 
 const EMPTY_SUMMARY = summarizeAnalyzed([])
+const DAY_MS = 24 * 60 * 60 * 1000
 
 function normalizeDirectory(directory) {
   return String(directory ?? "")
@@ -95,7 +95,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function setScope(value) {
-    const next = value === "all" ? "all" : value === "session" ? "session" : "project"
+    const next = value === "all" ? "all" : "session"
     if (next === scopeMode) return
     scopeMode = next
     if (!disposed) scopeChanged.Fire()
@@ -293,13 +293,13 @@ module.exports = plugin.defineWindow((ctx) => {
       .sort(compareGroups)
   }
 
-  function buildScopeView(aggregate, directory, mode, sessionId) {
+  function buildScopeView(aggregate, directory, mode, sessionId, now) {
     if (!aggregate) return null
     if (mode === "all") {
       return {
         mode: "all",
         directory: "全部项目",
-        rangeText: `全部 ${aggregate.byProject.length} 个项目目录`,
+        rangeText: `全部 ${aggregate.byProject.length} 个项目目录 · 全部历史`,
         summary: aggregate.overall,
         sessions: aggregate.bySession,
         models: aggregate.byModel,
@@ -310,70 +310,57 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     }
 
-    if (mode === "session") {
-      const group = sessionId
-        ? aggregate.bySession.find((item) => item.sessionId === sessionId)
-        : null
-      const analyzed = sessionId
-        ? aggregate.analyzed.filter((item) => item.sessionId === sessionId)
-        : []
-      const targetDirectory = group?.directory ?? (directory || "")
-      const project = targetDirectory ? projectGroupFor(aggregate, targetDirectory) : null
-      const title = group?.sessionTitle || sessionId || "未命名会话"
-      return {
-        mode: "session",
-        directory: targetDirectory || "未识别项目",
-        rangeText: `当前会话：${title}（${sessionId || "—"}）${targetDirectory ? ` · ${targetDirectory}` : ""}`,
-        summary: group ?? EMPTY_SUMMARY,
-        sessions: group ? [group] : [],
-        models: groupModels(analyzed),
-        projects: project ? [project] : [],
-        messageCount: analyzed.length,
-        sessionCount: sessionId ? 1 : 0,
-        projectCount: project || targetDirectory ? 1 : 0,
-      }
-    }
-
-    const group = projectGroupFor(aggregate, directory)
+    const group = sessionId
+      ? aggregate.bySession.find((item) => item.sessionId === sessionId)
+      : null
+    const cutoff = Number(now) - DAY_MS
+    const analyzed = sessionId
+      ? aggregate.analyzed.filter(
+          (item) =>
+            item.sessionId === sessionId &&
+            item.timestamp != null &&
+            item.timestamp >= cutoff,
+        )
+      : []
+    const summary = summarizeAnalyzed(analyzed)
     const targetDirectory = group?.directory ?? (directory || "")
-    const analyzed = targetDirectory
-      ? aggregate.analyzed.filter((item) => sameDirectory(item.directory, targetDirectory))
-      : []
-    const summary = group ?? EMPTY_SUMMARY
-    const sessions = targetDirectory
-      ? aggregate.bySession.filter((item) => sameDirectory(item.directory, targetDirectory))
-      : []
-
+    const title = group?.sessionTitle || sessionId || "未命名会话"
+    const sessionMeta = {
+      key: sessionId ?? "unknown",
+      sessionId,
+      sessionTitle: group?.sessionTitle ?? null,
+      directory: targetDirectory || null,
+      parentID: group?.parentID ?? null,
+    }
     return {
-      mode: "project",
+      mode: "session",
       directory: targetDirectory || "未识别项目",
-      rangeText: `项目目录：${targetDirectory || "未识别项目"}`,
+      rangeText: `当前会话：${title}（${sessionId || "—"}）· 最近 24 小时${targetDirectory ? ` · ${targetDirectory}` : ""}`,
       summary,
-      sessions,
+      sessions: sessionId ? [{ ...sessionMeta, ...summary }] : [],
       models: groupModels(analyzed),
-      projects: group ? [group] : [],
+      projects: [],
       messageCount: analyzed.length,
-      sessionCount: sessions.length,
-      projectCount: group ? 1 : 0,
+      sessionCount: sessionId ? 1 : 0,
+      projectCount: 0,
+      windowStart: cutoff,
     }
   }
 
-  function getScopeView(aggregate, directory, mode, sessionId) {
+  function getScopeView(aggregate, directory, mode, sessionId, now) {
     if (!aggregate) return null
+    // The 24-hour window moves with the clock, so rebuild it per render instead of caching it.
+    if (mode !== "all") {
+      return buildScopeView(aggregate, directory, "session", sessionId, now)
+    }
     let byKey = scopeCache.get(aggregate)
     if (!byKey) {
       byKey = new Map()
       scopeCache.set(aggregate, byKey)
     }
-    const key =
-      mode === "all"
-        ? "all"
-        : mode === "session"
-          ? `session:${sessionId ?? ""}`
-          : `project:${normalizeDirectory(directory)}`
-    if (byKey.has(key)) return byKey.get(key)
-    const view = buildScopeView(aggregate, directory, mode, sessionId)
-    byKey.set(key, view)
+    if (byKey.has("all")) return byKey.get("all")
+    const view = buildScopeView(aggregate, directory, "all", sessionId, now)
+    byKey.set("all", view)
     return view
   }
 
@@ -541,7 +528,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!state.aggregate) {
       if (state.status === "error") text = `${market.shortLabel} · 人民币统计加载失败`
     } else {
-      const scope = getScopeView(state.aggregate, directory, "session", props.sessionId)
+      const scope = getScopeView(state.aggregate, directory, "session", props.sessionId, market.ts)
       stats = scope ? scope.summary : EMPTY_SUMMARY
       const paidCount = stats.priced.messages
       const freeCount = stats.free.messages
@@ -566,13 +553,13 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     const paidHelp =
       stats.priced.messages > 0
-        ? `当前会话付费估算 ${formatCny(stats.priced.cny, 4)}（${formatInt(stats.priced.messages)} 条付费回复，仅 DeepSeek 付费模型）`
-        : "当前会话暂无付费回复"
+        ? `当前会话最近 24 小时付费估算 ${formatCny(stats.priced.cny, 4)}（${formatInt(stats.priced.messages)} 条付费回复，仅 DeepSeek 付费模型）`
+        : "当前会话最近 24 小时暂无付费回复"
     const freeHelp =
       stats.free.messages > 0
-        ? `；免费使用额度 ${formatInt(stats.free.messages)} 条回复，实际 ¥0.00${freeReferenceNote(stats.free)}，不计入付费合计`
+        ? `；最近 24 小时免费使用额度 ${formatInt(stats.free.messages)} 条回复，实际 ¥0.00${freeReferenceNote(stats.free)}，不计入付费合计`
         : ""
-    const help = `${market.label}（${market.reasonText}）。下次${market.nextLabel}：${formatBeijingDateTime(market.nextFlipAt)}（北京时间）。${paidHelp}${freeHelp}。点击打开计费明细（可切换当前会话 / 当前项目 / 全部项目）；原生 USD 保持不变。`
+    const help = `${market.label}（${market.reasonText}）。下次${market.nextLabel}：${formatBeijingDateTime(market.nextFlipAt)}（北京时间）。${paidHelp}${freeHelp}。点击打开计费明细（可切换当前会话 24 小时内 / 全部项目）；原生 USD 保持不变。`
     return ui.button({
       key: "ds-pricing-header",
       text,
@@ -589,7 +576,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const directory = resolveDirectory(props)
     const mode = scopeMode
     const scope = state.aggregate
-      ? getScopeView(state.aggregate, directory, mode, props.sessionId)
+      ? getScopeView(state.aggregate, directory, mode, props.sessionId, market.ts)
       : null
     const stats = scope ? scope.summary : EMPTY_SUMMARY
     const children = []
@@ -598,7 +585,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ui.row({ key: "title-row", w: "full", align: "center", justify: "between", gap: 8 }, [
         ui.col({ gap: 2, grow: 1 }, [
           ui.text("DeepSeek 计费", { size: 18, weight: "semibold", color: "text-strong" }),
-          ui.text("当前会话默认 · 付费与免费使用额度分列 · 不修改原生右上角 USD", {
+          ui.text("当前会话 24 小时内默认 · 付费与免费使用额度分列 · 不修改原生右上角 USD", {
             size: 11,
             color: "text-weak",
             wrap: true,
@@ -710,15 +697,14 @@ module.exports = plugin.defineWindow((ctx) => {
               size: "small",
               variant: "pill",
               items: [
-                { id: "session", label: "当前会话" },
-                { id: "project", label: "当前项目" },
+                { id: "session", label: "当前会话 24 小时内" },
                 { id: "all", label: "全部项目" },
               ],
               onChange: view.Handler((event) => setScope(event.value)),
             }),
             ui.text(
               mode === "session"
-                ? `${formatInt(scope.messageCount)} 条回复 · 当前会话`
+                ? `${formatInt(scope.messageCount)} 条回复 · 最近 24 小时`
                 : `${scope.projectCount} 个项目 · ${formatInt(scope.sessionCount)} 个会话 · ${formatInt(scope.messageCount)} 条回复`,
               { size: 11, color: "text-weak", grow: 1, wrap: true },
             ),
@@ -728,12 +714,12 @@ module.exports = plugin.defineWindow((ctx) => {
             color: "text-weaker",
             wrap: true,
           }),
-          mode !== "session"
-            ? ui.text(
-                "提示：项目/全部项目会汇总多个会话；只想看当前会话请切换到「当前会话」。",
-                { size: 10, color: "text-weaker", wrap: true },
-              )
-            : null,
+          ui.text(
+            mode === "session"
+              ? "统计窗口：仅统计当前会话中完成时间距今 24 小时以内的 assistant 回复；付费与免费使用额度分别统计。"
+              : "提示：「全部项目」汇总本机所有项目和全部历史消息；只看当前会话最近 24 小时请切回「当前会话 24 小时内」。",
+            { size: 10, color: "text-weaker", wrap: true },
+          ),
         ],
       ),
     )
@@ -748,7 +734,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       freeSubParts.push("不计入付费合计")
     } else {
-      freeSubParts.push("当前范围没有免费模型回复")
+      freeSubParts.push(mode === "session" ? "最近 24 小时没有免费模型回复" : "当前范围没有免费模型回复")
     }
     children.push(
       ui.row({ key: "kpis", w: "full", gap: 8, wrap: true, align: "stretch" }, [
@@ -902,7 +888,11 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } else {
       tokenChildren.push(
-        ui.text("当前范围没有免费模型回复。", { size: 11, color: "text-weak", wrap: true }),
+        ui.text(mode === "session" ? "最近 24 小时没有免费模型回复。" : "当前范围没有免费模型回复。", {
+          size: 11,
+          color: "text-weak",
+          wrap: true,
+        }),
       )
     }
     tokenChildren.push(
@@ -1101,7 +1091,7 @@ module.exports = plugin.defineWindow((ctx) => {
     children.push(
       sectionCard(
         "session-card",
-        mode === "all" ? "会话明细（全部项目）" : "会话明细（当前项目）",
+        mode === "all" ? "会话明细（全部项目）" : "会话明细（当前会话 24 小时内）",
         "包含主会话与子代理会话；展示付费金额与免费使用额度，命中率为该会话全部模型 token 汇总",
         sessionRows,
       ),
@@ -1148,7 +1138,7 @@ module.exports = plugin.defineWindow((ctx) => {
           { size: 11, color: "text-weak", wrap: true },
         ),
         ui.text(
-          "统计范围：默认当前会话；可切换当前项目（同一目录下全部会话）或全部项目。所有范围都包含主会话与子代理会话、所有模型；只读 OpenCode 本地 API，不写入数据库。",
+          "统计范围：默认「当前会话 24 小时内」，只统计当前会话中完成时间（completed ?? created）距今 24 小时以内的 assistant 回复；可切换「全部项目」查看本机所有项目、所有会话与全部历史（含子代理会话）。所有模型均纳入统计；只读 OpenCode 本地 API，不写入数据库。",
           { size: 11, color: "text-weak", wrap: true },
         ),
         ui.text(
