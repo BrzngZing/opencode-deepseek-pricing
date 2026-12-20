@@ -549,18 +549,18 @@ module.exports = plugin.defineWindow((ctx) => {
         text = `${market.shortLabel}时 · 暂无消息`
       } else if (props.compact) {
         const parts = [market.shortLabel, formatCountdown(market.countdownMs)]
-        if (paidCount > 0) parts.push(`付 ${formatCny(stats.priced.cny, 2)}`)
-        if (freeCount > 0) parts.push(`免 ${formatInt(freeCount)} 条`)
+        if (paidCount > 0 || freeCount > 0) parts.push(formatCny(stats.priced.cny, 2))
+        else parts.push(`未计价 ${formatInt(stats.unpriced.messages)} 条`)
         text = parts.join(" · ")
       } else {
         const parts = [
           `${market.shortLabel}时`,
           `${formatCountdown(market.countdownMs)} 后转${market.nextShortLabel}`,
         ]
-        if (paidCount > 0) parts.push(`付费 ${formatCny(stats.priced.cny, 2)}`)
-        if (freeCount > 0) parts.push(`免费 ${formatInt(freeCount)} 条`)
-        if (paidCount === 0 && freeCount === 0) parts.push(`未计价 ${formatInt(stats.unpriced.messages)} 条`)
-        if (paidCount > 0) parts.push(`命中 ${formatHitRate(stats.priced.hit.rate)}`)
+        if (paidCount > 0 || freeCount > 0) parts.push(formatCny(stats.priced.cny, 2))
+        else parts.push(`未计价 ${formatInt(stats.unpriced.messages)} 条`)
+        const hit = paidCount > 0 ? stats.priced.hit : stats.hit
+        if (paidCount > 0 || freeCount > 0) parts.push(`命中 ${formatHitRate(hit.rate)}`)
         text = parts.join(" · ")
       }
     }
