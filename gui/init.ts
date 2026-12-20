@@ -74,7 +74,7 @@ module.exports = plugin.defineWindow((ctx) => {
     aggregate: null,
     updatedAt: 0,
   }
-  let scopeMode = "session"
+  let scopeMode = "24h"
   let running = false
   let queued = false
   let queuedForce = false
@@ -95,7 +95,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function setScope(value) {
-    const next = value === "all" ? "all" : "session"
+    const next = value === "all" ? "all" : value === "session" ? "session" : "24h"
     if (next === scopeMode) return
     scopeMode = next
     if (!disposed) scopeChanged.Fire()
@@ -314,15 +314,16 @@ module.exports = plugin.defineWindow((ctx) => {
       ? aggregate.bySession.find((item) => item.sessionId === sessionId)
       : null
     const cutoff = Number(now) - DAY_MS
-    const analyzed = sessionId
-      ? aggregate.analyzed.filter(
-          (item) =>
-            item.sessionId === sessionId &&
-            item.timestamp != null &&
-            item.timestamp >= cutoff,
-        )
+    const allSessionAnalyzed = sessionId
+      ? aggregate.analyzed.filter((item) => item.sessionId === sessionId)
       : []
-    const summary = summarizeAnalyzed(analyzed)
+    const is24h = mode !== "session"
+    const analyzed = is24h
+      ? allSessionAnalyzed.filter(
+          (item) => item.timestamp != null && item.timestamp >= cutoff,
+        )
+      : allSessionAnalyzed
+    const summary = is24h ? summarizeAnalyzed(analyzed) : group ?? summarizeAnalyzed(analyzed)
     const targetDirectory = group?.directory ?? (directory || "")
     const title = group?.sessionTitle || sessionId || "未命名会话"
     const sessionMeta = {
@@ -332,26 +333,35 @@ module.exports = plugin.defineWindow((ctx) => {
       directory: targetDirectory || null,
       parentID: group?.parentID ?? null,
     }
+    const currentSessionEntry = is24h
+      ? sessionId
+        ? [{ ...sessionMeta, ...summary }]
+        : []
+      : group
+        ? [group]
+        : []
     return {
-      mode: "session",
+      mode: is24h ? "24h" : "session",
       directory: targetDirectory || "未识别项目",
-      rangeText: `当前会话：${title}（${sessionId || "—"}）· 最近 24 小时${targetDirectory ? ` · ${targetDirectory}` : ""}`,
+      rangeText: is24h
+        ? `当前会话 · 最近 24 小时：${title}（${sessionId || "—"}）${targetDirectory ? ` · ${targetDirectory}` : ""}`
+        : `当前会话 · 全部历史：${title}（${sessionId || "—"}）${targetDirectory ? ` · ${targetDirectory}` : ""}`,
       summary,
-      sessions: sessionId ? [{ ...sessionMeta, ...summary }] : [],
+      sessions: currentSessionEntry,
       models: groupModels(analyzed),
       projects: [],
       messageCount: analyzed.length,
       sessionCount: sessionId ? 1 : 0,
       projectCount: 0,
-      windowStart: cutoff,
+      windowStart: is24h ? cutoff : null,
     }
   }
 
   function getScopeView(aggregate, directory, mode, sessionId, now) {
     if (!aggregate) return null
-    // The 24-hour window moves with the clock, so rebuild it per render instead of caching it.
+    // The 24-hour window moves with the clock, so rebuild session scopes per render.
     if (mode !== "all") {
-      return buildScopeView(aggregate, directory, "session", sessionId, now)
+      return buildScopeView(aggregate, directory, mode === "session" ? "session" : "24h", sessionId, now)
     }
     let byKey = scopeCache.get(aggregate)
     if (!byKey) {
@@ -528,7 +538,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!state.aggregate) {
       if (state.status === "error") text = `${market.shortLabel} · 人民币统计加载失败`
     } else {
-      const scope = getScopeView(state.aggregate, directory, "session", props.sessionId, market.ts)
+      const scope = getScopeView(state.aggregate, directory, "24h", props.sessionId, market.ts)
       stats = scope ? scope.summary : EMPTY_SUMMARY
       const paidCount = stats.priced.messages
       const freeCount = stats.free.messages
@@ -559,7 +569,7 @@ module.exports = plugin.defineWindow((ctx) => {
       stats.free.messages > 0
         ? `；最近 24 小时免费使用额度 ${formatInt(stats.free.messages)} 条回复，实际 ¥0.00${freeReferenceNote(stats.free)}，不计入付费合计`
         : ""
-    const help = `${market.label}（${market.reasonText}）。下次${market.nextLabel}：${formatBeijingDateTime(market.nextFlipAt)}（北京时间）。${paidHelp}${freeHelp}。点击打开计费明细（可切换当前会话 24 小时内 / 全部项目）；原生 USD 保持不变。`
+    const help = `${market.label}（${market.reasonText}）。下次${market.nextLabel}：${formatBeijingDateTime(market.nextFlipAt)}（北京时间）。${paidHelp}${freeHelp}。点击打开计费明细（可切换 24 小时内 / 当前会话 / 全部项目）；原生 USD 保持不变。`
     return ui.button({
       key: "ds-pricing-header",
       text,
@@ -697,15 +707,18 @@ module.exports = plugin.defineWindow((ctx) => {
               size: "small",
               variant: "pill",
               items: [
-                { id: "session", label: "当前会话 24 小时内" },
+                { id: "24h", label: "24 小时内" },
+                { id: "session", label: "当前会话" },
                 { id: "all", label: "全部项目" },
               ],
               onChange: view.Handler((event) => setScope(event.value)),
             }),
             ui.text(
-              mode === "session"
+              mode === "24h"
                 ? `${formatInt(scope.messageCount)} 条回复 · 最近 24 小时`
-                : `${scope.projectCount} 个项目 · ${formatInt(scope.sessionCount)} 个会话 · ${formatInt(scope.messageCount)} 条回复`,
+                : mode === "session"
+                  ? `${formatInt(scope.messageCount)} 条回复 · 当前会话全部历史`
+                  : `${scope.projectCount} 个项目 · ${formatInt(scope.sessionCount)} 个会话 · ${formatInt(scope.messageCount)} 条回复`,
               { size: 11, color: "text-weak", grow: 1, wrap: true },
             ),
           ]),
@@ -715,9 +728,11 @@ module.exports = plugin.defineWindow((ctx) => {
             wrap: true,
           }),
           ui.text(
-            mode === "session"
+            mode === "24h"
               ? "统计窗口：仅统计当前会话中完成时间距今 24 小时以内的 assistant 回复；付费与免费使用额度分别统计。"
-              : "提示：「全部项目」汇总本机所有项目和全部历史消息；只看当前会话最近 24 小时请切回「当前会话 24 小时内」。",
+              : mode === "session"
+                ? "当前会话：统计本会话全部历史回复（含早于 24 小时的消息），不含其他会话；付费与免费使用额度分别统计。"
+                : "提示：「全部项目」汇总本机所有项目和全部历史消息；只看当前会话请切回「24 小时内」或「当前会话」。",
             { size: 10, color: "text-weaker", wrap: true },
           ),
         ],
@@ -734,7 +749,13 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       freeSubParts.push("不计入付费合计")
     } else {
-      freeSubParts.push(mode === "session" ? "最近 24 小时没有免费模型回复" : "当前范围没有免费模型回复")
+      freeSubParts.push(
+        mode === "24h"
+          ? "最近 24 小时没有免费模型回复"
+          : mode === "session"
+            ? "当前会话没有免费模型回复"
+            : "当前范围没有免费模型回复",
+      )
     }
     children.push(
       ui.row({ key: "kpis", w: "full", gap: 8, wrap: true, align: "stretch" }, [
@@ -888,11 +909,18 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } else {
       tokenChildren.push(
-        ui.text(mode === "session" ? "最近 24 小时没有免费模型回复。" : "当前范围没有免费模型回复。", {
-          size: 11,
-          color: "text-weak",
-          wrap: true,
-        }),
+        ui.text(
+          mode === "24h"
+            ? "最近 24 小时没有免费模型回复。"
+            : mode === "session"
+              ? "当前会话没有免费模型回复。"
+              : "当前范围没有免费模型回复。",
+          {
+            size: 11,
+            color: "text-weak",
+            wrap: true,
+          },
+        ),
       )
     }
     tokenChildren.push(
@@ -1091,7 +1119,11 @@ module.exports = plugin.defineWindow((ctx) => {
     children.push(
       sectionCard(
         "session-card",
-        mode === "all" ? "会话明细（全部项目）" : "会话明细（当前会话 24 小时内）",
+        mode === "all"
+          ? "会话明细（全部项目）"
+          : mode === "session"
+            ? "会话明细（当前会话）"
+            : "会话明细（当前会话 24 小时内）",
         "包含主会话与子代理会话；展示付费金额与免费使用额度，命中率为该会话全部模型 token 汇总",
         sessionRows,
       ),
@@ -1138,7 +1170,7 @@ module.exports = plugin.defineWindow((ctx) => {
           { size: 11, color: "text-weak", wrap: true },
         ),
         ui.text(
-          "统计范围：默认「当前会话 24 小时内」，只统计当前会话中完成时间（completed ?? created）距今 24 小时以内的 assistant 回复；可切换「全部项目」查看本机所有项目、所有会话与全部历史（含子代理会话）。所有模型均纳入统计；只读 OpenCode 本地 API，不写入数据库。",
+          "统计范围：分为「24 小时内」（默认，当前会话中完成时间 completed ?? created 距今 24 小时以内的 assistant 回复）、「当前会话」（当前会话全部历史回复）与「全部项目」（本机所有项目、所有会话与全部历史，含子代理会话）；三个范围都统计所有模型，只读 OpenCode 本地 API，不写入数据库。",
           { size: 11, color: "text-weak", wrap: true },
         ),
         ui.text(
