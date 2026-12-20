@@ -95,7 +95,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function setScope(value) {
-    const next = value === "all" ? "all" : "project"
+    const next = value === "all" ? "all" : value === "session" ? "session" : "project"
     if (next === scopeMode) return
     scopeMode = next
     if (!disposed) scopeChanged.Fire()
